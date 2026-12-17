@@ -320,6 +320,39 @@ const BIN_GVIZ_URL = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq
 const ENTRIES_SHEET_NAME = "Audit Entries";
 const ENTRIES_GVIZ_URL = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:json&headers=1&sheet=${encodeURIComponent(ENTRIES_SHEET_NAME)}`;
 
+// ---- NEW: gid of each tab (sheet URL me gid=... se milega) ----
+const MAIN_GID = "980524523";   // "EAN RAW Final Summary" tab
+const ENTRIES_GID = "";          // <-- "Audit Entries" tab ka gid yahan daalo
+
+// ---- NEW: CSV parser (quotes / commas / newlines handle karta hai) ----
+function parseCsv(text){
+  const rows=[]; let row=[], cur='', q=false;
+  for(let i=0;i<text.length;i++){
+    const ch=text[i];
+    if(q){
+      if(ch==='"'){ if(text[i+1]==='"'){cur+='"';i++;} else q=false; }
+      else cur+=ch;
+    } else if(ch==='"') q=true;
+    else if(ch===','){ row.push(cur); cur=''; }
+    else if(ch==='\n'||ch==='\r'){
+      if(ch==='\r'&&text[i+1]==='\n') i++;
+      row.push(cur); rows.push(row); row=[]; cur='';
+    } else cur+=ch;
+  }
+  if(cur!==''||row.length){ row.push(cur); rows.push(row); }
+  return rows;
+}
+
+// ---- NEW: Sheet ka raw text column (alphabet + numeric dono) — gviz type-inference bypass ----
+async function fetchTextColumn(gid, colIdx){
+  if(!gid) return [];
+  try{
+    const res = await fetch(`https://docs.google.com/spreadsheets/d/${SHEET_ID}/export?format=csv&gid=${gid}`);
+    if(!res.ok) return [];
+    return parseCsv(await res.text()).map(r => (r[colIdx]||'').trim());
+  }catch(e){ console.warn('[audit-dashboard] text column fetch failed:', e); return []; }
+}
+
 function colLetter(i){ let s=''; i++; while(i>0){ s=String.fromCharCode(65+((i-1)%26))+s; i=Math.floor((i-1)/26);} return s; }
 
 // Fetches a single-row range (e.g. "D2:O2") on its own. Scoping the query to
@@ -519,11 +552,18 @@ async function loadData(){
     }
     console.log('[audit-dashboard] BIN summary ->', { binHeaderRow, binHeaderCol, count: binSummary.length, binSummary });
 
+    // CHANGED: EAN column (A) ko CSV export se bhi padho, taaki alphabetic EAN
+    // (jo gviz me null aate hain) skip na ho. CSV row index == gviz rows index.
+    const eanCsvCol = await fetchTextColumn(MAIN_GID, 0);
+
     rawRows = [];
     for(let r = 2; r < rows.length; r++){
       const c = rows[r].c;
-      if(!c || !c[0] || c[0].v === null || c[0].v === '') continue;
-      const ean = String(c[0] && (c[0].v ?? c[0].f) || '');
+      if(!c) continue;
+      let ean = (c[0] && (c[0].v ?? c[0].f) != null) ? String(c[0].v ?? c[0].f) : '';
+      if(!ean) ean = eanCsvCol[r] || '';
+      ean = ean.trim();
+      if(!ean) continue;
       const sys = cellNum(c[1]);
       const phy = cellNum(c[2]);
       const teamVals = [];
@@ -591,12 +631,16 @@ async function fetchAuditEntries(){
     return m ? new Date(+m[1], +m[2], +m[3], +(m[4]||0), +(m[5]||0), +(m[6]||0)).getTime() : 0;
   };
 
+  // CHANGED: EAN column (D) ka raw text CSV se; csv row 0 = header, so data row r -> csv index r+1
+  const eanCsvCol = await fetchTextColumn(ENTRIES_GID, 3);
+
   const out = [];
   for(let r = 0; r < tabRows.length; r++){
     const c = tabRows[r].c;
     if(!c) continue;
-    const ean = cellText(c[3]);
-    if(!ean || ean.trim().toLowerCase() === 'ean') continue; // skip blanks / stray header row
+    let ean = cellText(c[3]) || eanCsvCol[r + 1] || '';
+    ean = ean.trim();
+    if(!ean || ean.toLowerCase() === 'ean') continue; // skip blanks / stray header row
     const caseSize = cellNum(c[5]), boxCount = cellNum(c[6]), looseQty = cellNum(c[7]);
     const boxQty = caseSize * boxCount;
     out.push({
